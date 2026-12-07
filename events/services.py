@@ -5,7 +5,7 @@ from rest_framework.exceptions import ValidationError
 from orders.models import Order, OrderItem
 
 from .models import Event, TicketType
-
+from tickets.models import Ticket
 
 @transaction.atomic  # the event and every affected order change together, or not at all
 def cancel_event(event):
@@ -37,6 +37,11 @@ def cancel_event(event):
     holds_released = affected.filter(status=Order.Status.PENDING).update(
         status=Order.Status.EXPIRED, updated_at=now
     )
+       
+    # 4. Tickets already issued for this event can no longer be used at the gate
+    Ticket.objects.filter(
+        order_item__ticket_type__event=event, status=Ticket.Status.VALID
+    ).update(status=Ticket.Status.CANCELLED)
 
     return {
         "event": event,

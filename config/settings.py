@@ -50,6 +50,7 @@ INSTALLED_APPS = [
     'events',
     'orders',
     'payments',
+    'tickets',
 ]
 
 MIDDLEWARE = [

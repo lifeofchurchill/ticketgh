@@ -5,6 +5,7 @@ from django.utils.dateparse import parse_datetime
 from orders.models import Order
 from . import paystack
 from .models import Payment
+from tickets.services import issue_tickets
 
 
 # Raised when Paystack can't help right now (502 Bad Gateway)
@@ -84,6 +85,7 @@ def confirm_payment(data):
     if order.status == Order.Status.PENDING and paid_at <= order.expires_at:
         order.status = Order.Status.PAID            # paid in time: the tickets are theirs
         result = "paid"
+        issue_tickets(order)                        # one ticket per seat, right away
     else:
         order.status = Order.Status.REFUND_PENDING  # paid too late, or the event was cancelled
         result = "refund_pending"
