@@ -168,3 +168,10 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": 60.0,                              # every 60 seconds
     },
 }
+
+# Email: while developing, save each email as a file instead of sending it
+EMAIL_BACKEND = env(
+    "EMAIL_BACKEND", default="django.core.mail.backends.filebased.EmailBackend"
+)
+EMAIL_FILE_PATH = BASE_DIR / "sent_emails"  # the folder the file backend saves into
+DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="TicketGH <tickets@ticketgh.local>")
