@@ -164,8 +164,12 @@ PAYSTACK_SECRET_KEY = env("PAYSTACK_SECRET_KEY")
 # Jobs that run on a timer. Celery Beat puts each one on the to-do list at the right time
 CELERY_BEAT_SCHEDULE = {
     "expire-overdue-orders": {
-        "task": "orders.tasks.expire_overdue_orders",  # which task to run
-        "schedule": 60.0,                              # every 60 seconds
+        "task": "orders.tasks.expire_overdue_orders",  # tidy up holds that ran out
+        "schedule": 60.0,                              # every minute
+    },
+    "check-pending-payments": {
+        "task": "payments.tasks.check_pending_payments",  # the lost-webhook safety net
+        "schedule": 300.0,                                # every 5 minutes
     },
 }
 
