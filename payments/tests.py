@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import json
-
 from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
@@ -14,6 +13,7 @@ from events.models import Event, TicketType
 from orders.models import Order, OrderItem
 from payments import paystack
 from payments.models import Payment
+from tickets.models import Ticket
 
 # Every test in this file may use the (temporary) test database
 pytestmark = pytest.mark.django_db
@@ -27,6 +27,15 @@ FAKE_PAYSTACK_DATA = {
 
 # The function our tests replace with a fake
 INITIALIZE = "payments.paystack.initialize_transaction"
+
+# A known, fake secret key for signing test webhooks
+TEST_SECRET = "sk_test_fake_secret"
+
+
+@pytest.fixture(autouse=True)
+def fake_paystack_secret(settings):
+    # Every test in this file uses the fake secret key
+    settings.PAYSTACK_SECRET_KEY = TEST_SECRET
 
 
 @pytest.fixture
@@ -44,10 +53,49 @@ def pending_order(organizer, attendee):
     return order
 
 
+@pytest.fixture
+def payment(pending_order):
+    # A payment attempt that Paystack has been asked to collect
+    return Payment.objects.create(
+        order=pending_order,
+        reference=f"{pending_order.reference}-1",
+        amount=pending_order.total,
+    )
+
+
 def pay(api_client, order):
     # Helper: tap "Pay" for this order
     return api_client.post(reverse("order-pay", kwargs={"reference": order.reference}))
 
+
+def charge_success(payment, amount=None, paid_at=None):
+    # A Paystack-style charge.success message for this payment
+    return {
+        "event": "charge.success",
+        "data": {
+            "reference": payment.reference,
+            "amount": amount if amount is not None else paystack.to_pesewas(payment.amount),
+            "currency": "GHS",
+            "status": "success",
+            "paid_at": (paid_at or timezone.now()).isoformat(),
+        },
+    }
+
+
+def send_webhook(api_client, message, signature=None):
+    # Send the message the way Paystack does: raw JSON bytes plus a signature header
+    body = json.dumps(message).encode()
+    if signature is None:
+        signature = hmac.new(TEST_SECRET.encode(), body, hashlib.sha512).hexdigest()
+    return api_client.post(
+        reverse("paystack-webhook"),
+        data=body,
+        content_type="application/json",
+        HTTP_X_PAYSTACK_SIGNATURE=signature,
+    )
+
+
+# ---------- Starting a payment (Lesson 28) ----------
 
 def test_to_pesewas_converts_exactly():
     assert paystack.to_pesewas(Decimal("500.00")) == 50000
@@ -72,9 +120,9 @@ def test_pay_starts_a_paystack_payment(api_client, attendee, pending_order):
     assert sent["amount"] == Decimal("1000.00")
 
     # The attempt was recorded
-    payment = Payment.objects.get(order=pending_order)
-    assert payment.amount == Decimal("1000.00")
-    assert payment.status == Payment.Status.INITIALIZED
+    recorded = Payment.objects.get(order=pending_order)
+    assert recorded.amount == Decimal("1000.00")
+    assert recorded.status == Payment.Status.INITIALIZED
 
 
 def test_pressing_pay_twice_reuses_the_same_payment(api_client, attendee, pending_order):
@@ -121,53 +169,8 @@ def test_paystack_being_down_gives_502_and_saves_nothing(api_client, attendee, p
     assert response.status_code == 502
     assert Payment.objects.count() == 0            # nothing half-saved
 
-# ---------- The webhook ----------
 
-TEST_SECRET = "sk_test_fake_secret"
-
-
-@pytest.fixture(autouse=True)
-def fake_paystack_secret(settings):
-    # Every test in this file uses a known, fake secret key
-    settings.PAYSTACK_SECRET_KEY = TEST_SECRET
-
-
-@pytest.fixture
-def payment(pending_order):
-    # A payment attempt that Paystack has been asked to collect
-    return Payment.objects.create(
-        order=pending_order,
-        reference=f"{pending_order.reference}-1",
-        amount=pending_order.total,
-    )
-
-
-def charge_success(payment, amount=None, paid_at=None):
-    # A Paystack-style charge.success message for this payment
-    return {
-        "event": "charge.success",
-        "data": {
-            "reference": payment.reference,
-            "amount": amount if amount is not None else paystack.to_pesewas(payment.amount),
-            "currency": "GHS",
-            "status": "success",
-            "paid_at": (paid_at or timezone.now()).isoformat(),
-        },
-    }
-
-
-def send_webhook(api_client, message, signature=None):
-    # Send the message the way Paystack does: raw JSON bytes plus a signature header
-    body = json.dumps(message).encode()
-    if signature is None:
-        signature = hmac.new(TEST_SECRET.encode(), body, hashlib.sha512).hexdigest()
-    return api_client.post(
-        reverse("paystack-webhook"),
-        data=body,
-        content_type="application/json",
-        HTTP_X_PAYSTACK_SIGNATURE=signature,
-    )
-
+# ---------- The webhook (Lesson 29) ----------
 
 def test_genuine_webhook_marks_the_order_paid(api_client, payment):
     response = send_webhook(api_client, charge_success(payment))
@@ -233,8 +236,11 @@ def test_delayed_webhook_for_an_on_time_payment_still_counts(api_client, payment
     assert payment.order.status == Order.Status.PAID
 
 
-def test_payment_for_a_stopped_order_goes_to_refund(api_client, payment):
-    # The event was cancelled while the buyer was paying, so the order was expired
+def test_payment_for_a_cancelled_event_goes_to_refund(api_client, payment):
+    # The event was cancelled while the buyer was paying (cancelling expires the order)
+    event = payment.order.items.get().ticket_type.event
+    event.status = Event.Status.CANCELLED
+    event.save()
     payment.order.status = Order.Status.EXPIRED
     payment.order.save()
 
@@ -259,3 +265,36 @@ def test_other_event_types_are_acknowledged(api_client, payment):
     response = send_webhook(api_client, {"event": "transfer.success", "data": {}})
 
     assert response.status_code == 200
+
+
+# ---------- Late messages and resold seats (Lesson 33) ----------
+
+def test_order_expired_by_the_tidy_job_still_counts_if_paid_in_time(api_client, payment):
+    # The tidy-up job marked the order Expired before the slow message arrived
+    payment.order.expires_at = timezone.now() - timedelta(minutes=1)
+    payment.order.status = Order.Status.EXPIRED
+    payment.order.save()
+    just_in_time = payment.order.expires_at - timedelta(seconds=1)
+
+    send_webhook(api_client, charge_success(payment, paid_at=just_in_time))
+
+    payment.order.refresh_from_db()
+    assert payment.order.status == Order.Status.PAID  # seats were still free: paid
+
+
+def test_on_time_payment_whose_seats_were_resold_goes_to_refund(api_client, payment, organizer):
+    # The hold ended before the message arrived...
+    order = payment.order
+    order.expires_at = timezone.now() - timedelta(minutes=1)
+    order.save()
+    just_in_time = order.expires_at - timedelta(seconds=1)
+    # ...and meanwhile someone else bought 49 of the 50 VIP seats, leaving only 1
+    vip = order.items.get().ticket_type
+    other_order = Order.objects.create(buyer=organizer, status=Order.Status.PAID)
+    OrderItem.objects.create(order=other_order, ticket_type=vip, quantity=49, unit_price=vip.price)
+
+    send_webhook(api_client, charge_success(payment, paid_at=just_in_time))
+
+    order.refresh_from_db()
+    assert order.status == Order.Status.REFUND_PENDING                  # 2 seats needed, 1 left
+    assert not Ticket.objects.filter(order_item__order=order).exists()  # no tickets issued

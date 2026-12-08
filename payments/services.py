@@ -1,11 +1,14 @@
 from django.db import transaction
 from django.utils import timezone
-from rest_framework.exceptions import APIException, ValidationError
 from django.utils.dateparse import parse_datetime
+from rest_framework.exceptions import APIException, ValidationError
+
+from events.models import Event, TicketType
 from orders.models import Order
+from tickets.services import issue_tickets
+
 from . import paystack
 from .models import Payment
-from tickets.services import issue_tickets
 
 
 # Raised when Paystack can't help right now (502 Bad Gateway)
@@ -52,6 +55,15 @@ def start_payment(order):
         provider_response=data,
     )
 
+
+def _seats_still_free(order, ticket_types):
+    # After a hold ends, its seats go back on sale. Are they all still unsold?
+    for item in order.items.all():
+        if item.quantity > ticket_types[item.ticket_type_id].available:
+            return False  # at least one seat now belongs to someone else
+    return True
+
+
 @transaction.atomic
 def confirm_payment(data):
     # data is the "data" part of Paystack's charge.success webhook
@@ -74,20 +86,42 @@ def confirm_payment(data):
     payment.status = Payment.Status.SUCCESS
     payment.save(update_fields=["status", "provider_response", "updated_at"])
 
-    # Now decide what happens to the order
+    # Lock in the same order as everywhere else: ticket types first, then the order
+    ticket_type_ids = payment.order.items.values_list("ticket_type_id", flat=True)
+    ticket_types = {
+        tt.id: tt
+        for tt in TicketType.objects.select_for_update(of=("self",))
+        .select_related("event")
+        .filter(id__in=ticket_type_ids)
+        .order_by("id")
+    }
     order = Order.objects.select_for_update().get(pk=payment.order_id)
+
     if order.status == Order.Status.PAID:
         return "duplicate_payment"   # already paid by another attempt: staff refund this one
 
     # When did the buyer actually pay? Paystack tells us; fall back to "now"
     paid_at = parse_datetime(data.get("paid_at") or "") or timezone.now()
+    event_cancelled = any(tt.event.status == Event.Status.CANCELLED for tt in ticket_types.values())
 
-    if order.status == Order.Status.PENDING and paid_at <= order.expires_at:
-        order.status = Order.Status.PAID            # paid in time: the tickets are theirs
-        result = "paid"
-        issue_tickets(order)                        # one ticket per seat, right away
-    else:
-        order.status = Order.Status.REFUND_PENDING  # paid too late, or the event was cancelled
+    if (
+        event_cancelled                                   # 1. the event isn't happening
+        or paid_at > order.expires_at                     # 2. paid after the deadline
+        or order.status not in (Order.Status.PENDING, Order.Status.EXPIRED)
+    ):
         result = "refund_pending"
-    order.save(update_fields=["status", "updated_at"])
+    elif timezone.now() <= order.expires_at:
+        result = "paid"            # 3. the hold is still running: the seats are theirs
+    elif _seats_still_free(order, ticket_types):
+        result = "paid"            # 4. the hold ended, but nobody took the seats meanwhile
+    else:
+        result = "refund_pending"  # 4. the seats went to someone else: refund
+
+    if result == "paid":
+        order.status = Order.Status.PAID
+        order.save(update_fields=["status", "updated_at"])
+        issue_tickets(order)       # one ticket per seat, right away
+    else:
+        order.status = Order.Status.REFUND_PENDING
+        order.save(update_fields=["status", "updated_at"])
     return result
